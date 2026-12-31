@@ -16,3 +16,6 @@
 __pycache__/
 *.py[cod]
 .venv/
+data/before-library.*
+data/*.db-wal
+data/*.db-shm

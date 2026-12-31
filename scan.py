@@ -2,6 +2,7 @@
 import json
 import re
 import threading
+import time
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
@@ -190,6 +191,28 @@ def collect(field, plan, config, say, feeds=(), imports=()):
     return list(c.found.values()), c.warnings
 
 
+def from_library(db, name, terms, config, strict=False):
+    """Posts the collector saved earlier that mention the terms.
+
+    Forums and subreddits belong to a field, so only fitting ones are used. When none fits, a deep scan
+    looks in all of them; a comparison of industries (strict) looks in none."""
+    cfg = config["search"]
+    places = [(f"forum:{_host(f['url'])}", f["about"]) for f in config.get("forums", [])]
+    places += [(f"reddit:{s['name']}", s["about"]) for s in config.get("subreddits", [])]
+    fitting = {source for source, about in places if _overlap(name, about)}
+    now = time.time()
+    recent = sources.day(now - cfg["max_age_days"] * 86400)
+    found = []
+    for p in store.search_posts(db, terms, sources.day(now - cfg["stackexchange_max_age_days"] * 86400),
+                                cfg["library_posts"]):
+        if p.source.startswith(("forum:", "reddit:")) and p.source not in fitting and (fitting or strict):
+            continue
+        if p.source == "hackernews" and (p.date < recent or re.search(cfg["skip_titles"], p.title, re.I)):
+            continue
+        found.append(p)
+    return found
+
+
 # ---- Numbers for the charts -----------------------------------------------
 
 def measure(leads, posts, rules):
@@ -233,10 +256,15 @@ def deep(field, config, ai=None, terms=(), new_terms=False, feeds=(), imports=()
         say("Groups: " + "; ".join(plan["groups"]))
     say("Terms: " + ", ".join(plan["terms"]))
     posts, warnings = collect(field, plan, config, say, feeds, imports)
+    db = db or store.open_db()
+    have = {p.key for p in posts}
+    saved = [p for p in from_library(db, field, plan["terms"], config) if p.key not in have]
+    say(f"Found {len(saved)} more posts in the library.")
+    new = store.save_posts(db, posts)
+    posts += saved
     if not posts:
         raise ScanError("Nothing was collected. " + ("; ".join(warnings) or "Try other search terms."))
-    db = db or store.open_db()
-    say(f"Collected {len(posts)} posts, {store.save_posts(db, posts)} of them new.")
+    say(f"Using {len(posts)} posts, {new} of them new.")
     say("Grouping complaints...")
     grouped = measure(group.problems(posts, config["rules"], plan["terms"], config["group"]), posts, config["rules"])
     leads, removed = None, 0
@@ -270,15 +298,19 @@ def broad(config, db=None, say=print):
             lanes[url].append((f"Forum {_host(url)}", i["name"],
                                _forum(url, i["terms"], cfg["topics_per_forum"] // 2, config)))
     c.run(lanes)
+    db = db or store.open_db()
+    new, live = store.save_posts(db, list(c.found.values())), len(c.found)
+    for i in config["industries"]:
+        c.add(from_library(db, i["name"], i["terms"], config, strict=True), i["name"])
     if not c.found:
         raise ScanError("Nothing was collected. " + "; ".join(c.warnings))
-    db = db or store.open_db()
-    say(f"Collected {len(c.found)} posts, {store.save_posts(db, list(c.found.values()))} of them new.")
+    say(f"Using {len(c.found)} posts: {live} read now ({new} of them new) and the rest from the library.")
     say("Grouping complaints...")
     industries, found = [], []
+    limits = {**config["group"], "max_posts": config["group"]["max_posts_broad"]}
     for i in config["industries"]:
         posts = [p for k, p in c.found.items() if i["name"] in c.tags[k]]
-        leads = group.problems(posts, config["rules"], i["terms"], config["group"])[:5] if posts else []
+        leads = group.problems(posts, config["rules"], i["terms"], limits)[:5] if posts else []
         found += [("rules", i["name"], l) for l in measure(leads, posts, config["rules"])]
         industries.append({"name": i["name"], **summarize(posts, config)})
     return {"id": store.save_scan(db, "broad", "All industries",

@@ -12,6 +12,24 @@ default_sites = ["softwarerecs", "freelancing", "workplace"]  # used with --no-a
 broad_terms = 4             # terms per industry in a broad scan (all industries share the daily limit)
 topics_per_forum = 12       # forum discussions to open in a deep scan, one second apart
 max_forums = 3              # forums to read in a deep scan
+library_posts = 3000        # posts the collector saved earlier to add to a scan, shared between its terms
+
+# The collector: reads a little at a time, day and night, while the website runs.
+[harvest]
+on = true
+days_back = 730             # how far back to read at first (Stack Exchange uses its own limit above)
+check_again_hours = 6       # after catching up, how often to look for new posts
+stackexchange_keep = 150    # daily requests left for your own scans, without a key (300 a day)
+stackexchange_keep_with_key = 500   # the same with STACKEXCHANGE_KEY in .env (10,000 a day)
+forum_pages = 100           # pages of discussions to go back in each forum (about 30 on a page)
+forum_gap_seconds = 3       # rest between two requests to the same forum
+comments_after_days = 3     # wait this long before reading the comments under a Reddit post
+
+# Weekly AI scans. They use your Claude allowance: 1-2 calls for each field.
+[auto]
+ai_fields = []              # at most 5, such as ["bookkeeping", "property management"]. Empty means never.
+day = "sunday"
+hour = 3                    # 0 to 23, in the time zone set by TZ in .env
 
 [ai]
 model = "sonnet"            # any model name that `claude --model` accepts
@@ -25,7 +43,8 @@ timeout_seconds = 400
 [group]
 min_points = 2              # rule points (below) a post needs to count as a complaint
 closeness = 0.18            # 0 to 1: lower makes fewer, broader groups
-max_posts = 600             # highest-scoring complaints to group
+max_posts = 1000            # highest-scoring complaints to group in a deep scan (1000 takes about 15 seconds)
+max_posts_broad = 600       # the same for each industry in a broad scan
 max_problems = 25           # problems to keep for each field
 
 # RSS or Atom feeds from niche forums. "all" is read for every field;
@@ -72,6 +91,112 @@ about = "crafts makers handmade laser custom products etsy"
 [[forums]]
 url = "https://community.make.com"
 about = "automation integrations no-code"
+
+# Subreddits the collector reads through Arctic Shift, a free archive run by volunteers. Reddit does not
+# endorse it, and it can be out of order for weeks; everything else keeps working without it.
+# "about" works as it does for forums.
+[[subreddits]]
+name = "AirBnBHosts"
+about = "short-term rental hosts airbnb vacation rental cleaning guests"
+[[subreddits]]
+name = "vrbo"
+about = "short-term rental hosts vacation rental guests"
+[[subreddits]]
+name = "Landlord"
+about = "landlords rental property tenants real estate"
+[[subreddits]]
+name = "PropertyManagement"
+about = "property management landlords tenants maintenance real estate"
+[[subreddits]]
+name = "shopify"
+about = "online shops ecommerce retail sellers stores"
+[[subreddits]]
+name = "ecommerce"
+about = "online shops ecommerce sellers shipping returns"
+[[subreddits]]
+name = "FulfillmentByAmazon"
+about = "online shops amazon sellers inventory"
+[[subreddits]]
+name = "Bookkeeping"
+about = "bookkeeping accounting accountants small business invoices"
+[[subreddits]]
+name = "Accounting"
+about = "accounting accountants tax audit"
+[[subreddits]]
+name = "taxpros"
+about = "tax preparers accounting accountants"
+[[subreddits]]
+name = "Construction"
+about = "construction contractors trades building"
+[[subreddits]]
+name = "Contractor"
+about = "contractors construction trades remodeling estimates"
+[[subreddits]]
+name = "Plumbing"
+about = "plumbing plumbers trades"
+[[subreddits]]
+name = "HVAC"
+about = "hvac heating cooling trades"
+[[subreddits]]
+name = "electricians"
+about = "electricians electrical trades"
+[[subreddits]]
+name = "Truckers"
+about = "trucking freight drivers"
+[[subreddits]]
+name = "FreightBrokers"
+about = "freight trucking logistics brokers carriers"
+[[subreddits]]
+name = "logistics"
+about = "logistics freight supply chain shipping"
+[[subreddits]]
+name = "farming"
+about = "farming agriculture growing crops livestock"
+[[subreddits]]
+name = "MarketGardening"
+about = "farming growing vegetables farmers market"
+[[subreddits]]
+name = "medicalbilling"
+about = "healthcare medical billing offices insurance claims"
+[[subreddits]]
+name = "PrivatePracticeDocs"
+about = "healthcare doctors medical practice offices"
+[[subreddits]]
+name = "Dentistry"
+about = "healthcare dentists dental offices"
+[[subreddits]]
+name = "LawFirm"
+about = "legal services law firms lawyers"
+[[subreddits]]
+name = "paralegal"
+about = "legal services law firms paralegals"
+[[subreddits]]
+name = "Lawyertalk"
+about = "legal services lawyers law"
+[[subreddits]]
+name = "Teachers"
+about = "teaching schools teachers grading"
+[[subreddits]]
+name = "k12sysadmin"
+about = "schools teaching technology administrators"
+[[subreddits]]
+name = "freelance"
+about = "freelancers agencies clients contracts"
+[[subreddits]]
+name = "agency"
+about = "agencies marketing clients freelancers"
+[[subreddits]]
+name = "sysadmin"
+about = "software it tech administrators servers"
+[[subreddits]]
+name = "msp"
+about = "it tech managed services software support"
+[[subreddits]]
+name = "devops"
+about = "software it tech cloud deployment"
+[[subreddits]]
+name = "smallbusiness"
+about = "small business owners office"
 
 # Industries compared in the broad scan. Terms are searched on Hacker News and the listed site.
 [[industries]]

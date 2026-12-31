@@ -2,9 +2,12 @@
 import csv
 import gzip
 import hashlib
+import html
 import io
 import json
+import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -19,11 +22,16 @@ from pathlib import Path
 
 HN = "https://hn.algolia.com/api/v1"
 SE = "https://api.stackexchange.com/2.3"
+ARCTIC = "https://arctic-shift.photon-reddit.com/api"
 MAX_BYTES = 20_000_000
 
 
 class SourceError(Exception):
-    pass
+    """status is the HTTP code, if there was one; wait is how many seconds the site asked us to stay away."""
+
+    def __init__(self, message, status=None, wait=None):
+        super().__init__(message)
+        self.status, self.wait = status, wait
 
 
 class LimitReached(SourceError):
@@ -32,7 +40,7 @@ class LimitReached(SourceError):
 
 @dataclass
 class Post:
-    source: str      # "hackernews", "stackexchange:diy", "rss:host" or "import"
+    source: str      # "hackernews", "stackexchange:diy", "forum:host", "reddit:Plumbing", ...
     id: str          # unique within the source
     thread: str      # posts in one discussion share this
     author: str
@@ -48,7 +56,8 @@ class Post:
 
     @property
     def person(self):
-        return f"{self.source}/{self.author}"
+        # A Reddit name is the same person in every subreddit.
+        return f"{'reddit' if self.source.startswith('reddit:') else self.source}/{self.author}"
 
 
 class _Text(HTMLParser):
@@ -89,6 +98,32 @@ def strip_html(markup):
     return tidy("".join(parser.out))
 
 
+_next, _pace_lock = {}, threading.Lock()
+
+
+def pace(service, gap):
+    """Wait for this service's next turn. The collector and scans share the turns, so together they
+    never ask more often than once every gap seconds."""
+    with _pace_lock:
+        start = max(time.monotonic(), _next.get(service, 0.0))
+        _next[service] = start + gap
+    time.sleep(max(0.0, start - time.monotonic()))
+
+
+def _hold(service, seconds):
+    with _pace_lock:
+        _next[service] = max(_next.get(service, 0.0), time.monotonic() + seconds)
+
+
+def _wait(headers):
+    for name in ("Retry-After", "X-RateLimit-Reset"):
+        try:
+            return min(86400.0, max(0.0, float(headers.get(name))))
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def _read(request):
     with urllib.request.urlopen(request, timeout=30) as response:
         body = response.read(MAX_BYTES + 1)
@@ -117,10 +152,11 @@ def fetch(url):
             raw = e.read()
             if e.headers.get("Content-Encoding") == "gzip":
                 raw = gzip.decompress(raw)
-            detail = json.loads(raw).get("error_message", "")
+            reply = json.loads(raw)
+            detail = str(reply.get("error_message") or reply.get("error") or "")[:200]
         except Exception:
             pass
-        raise SourceError(f"HTTP {e.code} {detail}".strip()) from e
+        raise SourceError(f"HTTP {e.code} {detail}".strip(), e.code, _wait(e.headers or {})) from e
     except (OSError, EOFError) as e:
         raise SourceError(str(e)) from e
     if len(body) > MAX_BYTES:
@@ -143,15 +179,12 @@ def day(timestamp):
 
 # ---- Hacker News ----------------------------------------------------------
 
-def hackernews_search(term, max_age_days, limit):
-    since = int(time.time()) - max_age_days * 86400
-    params = {"query": f'"{term}"', "tags": "(comment,ask_hn)", "advancedSyntax": "true",
-              "hitsPerPage": limit, "numericFilters": f"created_at_i>{since}"}
-    hits = fetch_json(f"{HN}/search", params)["hits"]
-    if len(hits) < 3 and " " in term:      # exact phrase too rare: match all the words instead
-        seen = {h["objectID"] for h in hits}
-        params["query"] = term
-        hits += [h for h in fetch_json(f"{HN}/search", params)["hits"] if h["objectID"] not in seen]
+def _hackernews(path, params=None):
+    pace("hackernews", 0.4)            # their limit is 10,000 requests an hour
+    return fetch_json(f"{HN}/{path}", params)
+
+
+def _hn_posts(hits, term):
     posts = []
     for h in hits:
         text = strip_html(h.get("comment_text") or h.get("story_text"))
@@ -163,8 +196,30 @@ def hackernews_search(term, max_age_days, limit):
     return posts
 
 
+def hackernews_search(term, max_age_days, limit):
+    since = int(time.time()) - max_age_days * 86400
+    params = {"query": f'"{term}"', "tags": "(comment,ask_hn)", "advancedSyntax": "true",
+              "hitsPerPage": limit, "numericFilters": f"created_at_i>{since}"}
+    hits = _hackernews("search", params)["hits"]
+    if len(hits) < 3 and " " in term:      # exact phrase too rare: match all the words instead
+        seen = {h["objectID"] for h in hits}
+        params["query"] = term
+        hits += [h for h in _hackernews("search", params)["hits"] if h["objectID"] not in seen]
+    return _hn_posts(hits, term)
+
+
+def hackernews_page(term, since, before, size=200):
+    """Posts written from since up to before, newest first: (posts, their times, whether there are more).
+
+    Moving "before" back is how to get past the 1,000 results one search can return."""
+    hits = _hackernews("search_by_date", {
+        "query": f'"{term}"', "tags": "(comment,ask_hn)", "advancedSyntax": "true", "hitsPerPage": size,
+        "numericFilters": f"created_at_i>={int(since)},created_at_i<{int(before)}"})["hits"]
+    return _hn_posts(hits, term), [h["created_at_i"] for h in hits], len(hits) >= size
+
+
 def hackernews_thread(story_id):
-    story = fetch_json(f"{HN}/items/{story_id}")
+    story = _hackernews(f"items/{story_id}")
     title, posts, stack = strip_html(story.get("title")), [], [story]
     while stack:
         item = stack.pop()
@@ -179,21 +234,29 @@ def hackernews_thread(story_id):
 
 # ---- Stack Exchange -------------------------------------------------------
 
-_se_wait_until = 0.0
+se_left = None       # requests left today, as last reported by Stack Exchange
+
+
+def until_tomorrow():
+    """Seconds until ten past midnight UTC, when daily limits have started again."""
+    return 86400 - time.time() % 86400 + 600
 
 
 def _stackexchange(path, **params):
-    global _se_wait_until
-    time.sleep(max(0.0, _se_wait_until - time.monotonic()))
+    global se_left
+    if key := os.environ.get("STACKEXCHANGE_KEY", "").strip():
+        params["key"] = key
+    pace("stackexchange", 0.1)
     try:
         data = fetch_json(f"{SE}/{path}", params)
     except SourceError as e:
-        if "too many requests" in str(e) or str(e).startswith("HTTP 429"):
-            raise LimitReached("the free daily limit is used up; try again tomorrow") from e
+        if "too many requests" in str(e) or e.status == 429 or str(e).startswith("HTTP 429"):
+            m = re.search(r"available in (\d+) seconds", str(e))
+            raise LimitReached("the free daily limit is used up; try again tomorrow", e.status,
+                               int(m[1]) if m else e.wait or until_tomorrow()) from e
         raise
-    _se_wait_until = time.monotonic() + max(0.1, data.get("backoff", 0))
-    if data.get("quota_remaining") == 0:
-        raise LimitReached("the free daily limit is used up; try again tomorrow")
+    _hold("stackexchange", data.get("backoff", 0))
+    se_left = data.get("quota_remaining", se_left)
     return data
 
 
@@ -236,6 +299,89 @@ def stackexchange_thread(site, question):
             for a in data["items"]]
 
 
+def stackexchange_page(term, site, since, before, size=100):
+    """Questions asked from since up to before, newest first: (posts, times, more, questions with answers)."""
+    data = _stackexchange("search/advanced", q=term, site=site, sort="creation", order="desc", pagesize=size,
+                          filter="withbody", fromdate=int(since), todate=int(before))
+    posts, answered = [], []
+    for item in data["items"]:
+        title = strip_html(item["title"])
+        posts.append(_se_post(site, item, item["question_id"], title, item["link"]))
+        if item.get("answer_count"):
+            answered.append((str(item["question_id"]), str(item["answer_count"]), {"title": title, "url": item["link"]}))
+    return posts, [i["creation_date"] for i in data["items"]], bool(data.get("has_more")), answered
+
+
+def stackexchange_answers(site, questions):
+    """Answers to many questions at once. questions: {id: {"title", "url"}}, at most 100."""
+    posts, page, more = [], 1, True
+    while more and page <= 5:
+        data = _stackexchange(f"questions/{';'.join(questions)}/answers", site=site, sort="votes", order="desc",
+                              pagesize=100, page=page, filter="withbody")
+        for a in data["items"]:
+            q = questions[str(a["question_id"])]
+            posts.append(_se_post(site, a, a["question_id"], q["title"],
+                                  f"{q['url'].split('/questions/')[0]}/a/{a['answer_id']}"))
+        more, page = data.get("has_more"), page + 1
+    return posts
+
+
+# ---- Reddit, through the Arctic Shift archive -----------------------------
+# A free archive run by volunteers. Reddit itself is never contacted.
+
+GONE = ("", "[deleted]", "[removed]", "[removed by reddit]")
+
+
+def _arctic(path, **params):
+    pace("arctic", 2.0)
+    data = fetch_json(f"{ARCTIC}/{path}", params)
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+        raise SourceError(f"unexpected reply: {str(data.get('error') if isinstance(data, dict) else data)[:200]}")
+    return data["data"]
+
+
+def _reddit_post(sub, item, thread, title, text, path):
+    author = item.get("author") or "[deleted]"
+    text = tidy(html.unescape(text or ""))
+    if text.lower() in GONE or author.lower() in ("[deleted]", "automoderator"):
+        return None
+    return Post(f"reddit:{sub}", str(item["id"]), thread, author, day(int(item["created_utc"])),
+                f"https://www.reddit.com/comments/{path}", title, text)
+
+
+def reddit_page(sub, since, before, size=100):
+    """Posts from since up to before, newest first: (posts, times, more, {post id: number of comments}).
+
+    The archive notes scores and comment counts about 36 hours after a post was written."""
+    items = _arctic("posts/search", subreddit=sub, after=int(since), before=int(before), sort="desc", limit=size)
+    posts, talked = [], {}
+    for item in items:
+        title = tidy(html.unescape(item.get("title") or ""))
+        post = _reddit_post(sub, item, str(item["id"]), title, item.get("selftext"), f"{item['id']}/")
+        if post:
+            posts.append(post)
+            talked[post.id] = item.get("num_comments") or 0
+    return posts, [int(i["created_utc"]) for i in items], len(items) >= size, talked
+
+
+def reddit_comments(sub, post_id, title):
+    posts, stack = [], [_arctic("comments/tree", link_id=f"t3_{post_id}", limit=500)]
+    while stack:                       # replies nest, and a comment without any has "" instead of a list
+        item = stack.pop()
+        if isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            if item.get("kind") == "more":
+                continue
+            inner = item["data"] if isinstance(item.get("data"), dict) else item
+            stack += [inner.get("children"), inner.get("replies")]
+            if "body" in inner:
+                post = _reddit_post(sub, inner, post_id, title, inner["body"], f"{post_id}/_/{inner['id']}/")
+                if post:
+                    posts.append(post)
+    return posts
+
+
 # ---- Forums running Discourse --------------------------------------------
 
 def _allowed(base):
@@ -250,37 +396,68 @@ def _allowed(base):
     return lambda path: rules.can_fetch("whine-tasting/1.0", base + path)
 
 
+_robots = {}
+
+
+def _forum(base):
+    """(address, host, a function that reads one page as JSON). robots.txt is read again every hour."""
+    base = base.rstrip("/")
+    host = urllib.parse.urlsplit(base).hostname
+    read_at, allowed = _robots.get(base, (None, None))
+    if read_at is None or time.monotonic() - read_at > 3600:
+        pace(host, 1.0)
+        allowed = _allowed(base)
+        _robots[base] = (time.monotonic(), allowed)
+
+    def get(path):
+        if not allowed(path):
+            raise SourceError(f"{host} does not allow automated reading")
+        pace(host, 1.0)
+        return fetch_json(base + path)
+    return base, host, get
+
+
+def _topic_posts(base, host, topic_id, data, title, since):
+    posts = []
+    for p in data["post_stream"]["posts"]:
+        text = strip_html(p.get("cooked"))
+        if text and p.get("post_type", 1) == 1 and p["created_at"][:10] >= since:
+            posts.append(Post(f"forum:{host}", str(p["id"]), str(topic_id), p["username"],
+                              p["created_at"][:10], f"{base}/t/{topic_id}/{p['post_number']}",
+                              strip_html(title), text))
+    return posts
+
+
 def discourse(base, max_age_days, limit, worth):
     """Read the most promising discussions. worth(title) scores a topic by its title.
 
     Forums ask robots not to use their search page, so this reads the topic lists and picks from them.
     """
-    base, allowed = base.rstrip("/"), _allowed(base.rstrip("/"))
-    host = urllib.parse.urlsplit(base).hostname
+    base, host, get = _forum(base)
     since, topics = day(time.time() - max_age_days * 86400), {}
     for path in ("/top.json?period=yearly", "/top.json?period=yearly&page=1",
                  "/top.json?period=all", "/latest.json"):
-        if not allowed(path):
-            raise SourceError(f"{host} does not allow automated reading")
-        time.sleep(1)
-        for t in fetch_json(base + path)["topic_list"]["topics"]:
+        for t in get(path)["topic_list"]["topics"]:
             if not t.get("pinned") and (t.get("last_posted_at") or "")[:10] >= since:
                 topics[t["id"]] = t
     best = sorted(topics.values(), key=lambda t: (worth(t["title"]), min(t["posts_count"], 20), t["id"]),
                   reverse=True)
     posts = []
     for t in best[:limit]:
-        path = f"/t/{int(t['id'])}.json"
-        if not allowed(path):
-            raise SourceError(f"{host} does not allow automated reading")
-        time.sleep(1)
-        for p in fetch_json(base + path)["post_stream"]["posts"]:
-            text = strip_html(p.get("cooked"))
-            if text and p.get("post_type", 1) == 1 and p["created_at"][:10] >= since:
-                posts.append(Post(f"forum:{host}", str(p["id"]), str(t["id"]), p["username"],
-                                  p["created_at"][:10], f"{base}/t/{t['id']}/{p['post_number']}",
-                                  strip_html(t["title"]), text))
+        posts += _topic_posts(base, host, int(t["id"]), get(f"/t/{int(t['id'])}.json"), t["title"], since)
     return posts
+
+
+def forum_topics(base, page):
+    """One page of the newest discussions: [(id, title, last posted at)]. An empty list is the end."""
+    _, _, get = _forum(base)
+    return [(int(t["id"]), t["title"], t.get("last_posted_at") or "")
+            for t in get(f"/latest.json?page={int(page)}")["topic_list"]["topics"] if not t.get("pinned")]
+
+
+def forum_topic(base, topic_id, title, since):
+    base, host, get = _forum(base)
+    return _topic_posts(base, host, int(topic_id), get(f"/t/{int(topic_id)}.json"), title, since)
 
 
 # ---- RSS and Atom ---------------------------------------------------------

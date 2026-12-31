@@ -15,8 +15,31 @@ Then open <http://localhost:8321>. Without Docker: `uv run whine.py serve`.
 - **Fields** scans one field in depth. Click any problem to read the quotes.
 - **Decide** compares up to four problems with your own scores and notes.
 
+- **Library** shows what has been collected in the background and what each site is doing.
+
 Results are saved in `data/`. The `painfinder.db`, `terms/` and `reports/` outside it are untouched
 copies from before the website.
+
+## Leave it running
+
+While the website runs, a collector reads a little from every source, day and night, and saves the posts.
+Scans search these as well as the live sites, so they get better over days. If a site is down
+or says stop, the collector waits and tries again by itself; a restart continues where it stopped.
+
+For a homelab, copy `.env.example` to `.env` and look at these:
+
+- **Stack Exchange key** (free): raises the limit from 300 to 10,000 requests a day.
+- **Other devices at home:** set `WHINE_BIND`, `WHINE_HOSTS` and `WHINE_PASSWORD`. The site then asks for the
+  password; any user name works. Never forward the port to the internet, because the password travels
+  unencrypted.
+- **Weekly AI scan:** list fields under `[auto]` in `config.toml`. The list starts empty, so nothing uses your
+  Claude allowance until you fill it in. A new field waits for the next chosen day.
+
+Reddit posts come from [Arctic Shift](https://github.com/ArthurHeitmann/arctic_shift), a free archive run by
+volunteers, which Reddit does not endorse. It was down on 2026-12-31 with no date for its return. The
+collector keeps checking and starts by itself. Choose subreddits in `config.toml`.
+
+`data/` grows with time. To back it up, stop the site first, then copy the folder.
 
 ## AI is optional
 
@@ -37,7 +60,7 @@ calls from your Claude allowance). To set it up for Docker, run `claude setup-to
   technical, so this matters most for trades and local businesses:
   - Forums: add ones that run Discourse to `config.toml`. Their robots.txt is checked every time.
   - RSS: `--feed https://forum.example/rss`, or list feeds in `config.toml`.
-  - Anything else (Reddit, Facebook groups, reviews): copy the text into a `.txt` file and add it
+  - Anything else (Facebook groups, reviews, a Reddit thread): copy the text into a `.txt` file and add it
     on the Fields page (or use `--import`). Put `---` on its own line between posts by different people. Each section counts as
     one person, so without separators a whole thread counts as one. Optional first lines:
 

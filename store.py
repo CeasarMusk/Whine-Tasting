@@ -1,6 +1,7 @@
 """Saved results: one SQLite file in data/, shared by the website and the commands."""
 import json
 import os
+import re
 import shutil
 import sqlite3
 from datetime import date, datetime
@@ -20,6 +21,20 @@ CREATE TABLE IF NOT EXISTS problems (id INTEGER PRIMARY KEY, scan INTEGER, made_
     problem TEXT, rating TEXT, data TEXT);
 CREATE TABLE IF NOT EXISTS decisions (problem INTEGER PRIMARY KEY, status TEXT, reach INTEGER,
     know INTEGER, test INTEGER, notes TEXT, updated TEXT);
+CREATE TABLE IF NOT EXISTS progress (job TEXT PRIMARY KEY, cursor TEXT, next_run REAL, failures INTEGER,
+    message TEXT);
+CREATE TABLE IF NOT EXISTS threads_todo (source TEXT, thread TEXT, version TEXT, ready REAL, info TEXT,
+    done INTEGER, PRIMARY KEY (source, thread));
+CREATE INDEX IF NOT EXISTS threads_waiting ON threads_todo (source, done, ready);
+CREATE TABLE IF NOT EXISTS arrivals (day TEXT, source TEXT, posts INTEGER, PRIMARY KEY (day, source));
+"""
+# The search index reads its text from the posts table by rowid. Never run VACUUM on this database:
+# it can renumber the rows and leave the index pointing at the wrong posts.
+INDEX = """
+CREATE VIRTUAL TABLE posts_index USING fts5(title, text, content='posts', tokenize='porter unicode61');
+CREATE TRIGGER posts_added AFTER INSERT ON posts BEGIN
+    INSERT INTO posts_index (rowid, title, text) VALUES (new.rowid, new.title, new.text); END;
+INSERT INTO posts_index (posts_index) VALUES ('rebuild');
 """
 STATUSES = ("interested", "interviewing", "dropped")
 
@@ -37,20 +52,137 @@ def prepare():
         shutil.copy2(HOME / "painfinder.db", DATA / "painfinder.db")
 
 
+def _indexed(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name = 'posts_index'").fetchone()
+
+
+def _backup(db, path):
+    """Copy the database before its first upgrade. An existing copy is never replaced."""
+    copy = Path(path).with_name("before-library.db")
+    if copy.exists():
+        return
+    part = copy.with_suffix(".part")
+    part.unlink(missing_ok=True)
+    out = sqlite3.connect(part)
+    try:
+        db.backup(out)
+    finally:
+        out.close()
+    part.replace(copy)
+
+
 def open_db(path=None):
-    db = sqlite3.connect(path or DATA / "painfinder.db", timeout=30)
+    path = path or DATA / "painfinder.db"
+    db = sqlite3.connect(path, timeout=60)
+    if not _indexed(db):
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name = 'posts'").fetchone() \
+                and db.execute("SELECT 1 FROM posts").fetchone():
+            _backup(db, path)
+        db.execute("PRAGMA journal_mode = WAL")     # lets scans read while the collector writes
+        db.executescript(DB)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if not _indexed(db):                    # another connection may have been faster
+                for statement in re.split(r";\n(?=CREATE|INSERT INTO posts_index \(posts_index)", INDEX.strip()):
+                    db.execute(statement)
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
     db.executescript(DB)
     return db
 
 
+# ---- Posts ----------------------------------------------------------------
+
+def _insert(db, posts):
+    """Add posts inside the caller's transaction and return how many were new."""
+    groups, new = {}, 0
+    for p in posts:
+        groups.setdefault(p.source, []).append(
+            (p.source, p.id, p.thread, p.author, p.date, p.url, p.title, p.text))
+    for source, rows in groups.items():
+        # rowcount, not total_changes: that one also counts what the index trigger writes
+        added = db.executemany("INSERT OR IGNORE INTO posts VALUES (?,?,?,?,?,?,?,?)", rows).rowcount
+        if added:
+            db.execute("INSERT INTO arrivals VALUES (?,?,?) ON CONFLICT DO UPDATE SET posts = posts + excluded.posts",
+                       (date.today().isoformat(), source, added))
+            new += added
+    return new
+
+
 def save_posts(db, posts):
     """Store posts and return how many were new."""
-    before = db.total_changes
     with db:
-        db.executemany("INSERT OR IGNORE INTO posts VALUES (?,?,?,?,?,?,?,?)",
-                       [(p.source, p.id, p.thread, p.author, p.date, p.url, p.title, p.text)
-                        for p in posts])
-    return db.total_changes - before
+        return _insert(db, posts)
+
+
+def search_posts(db, terms, since="", limit=3000):
+    """Newest saved posts that mention any of the terms. Each term gets an equal share of the limit."""
+    found = {}
+    for term in terms:
+        words = re.findall(r"\w+", term)
+        if not words:
+            continue
+        # Quoted words are plain text to FTS5, so nothing typed by a person can act as search syntax.
+        quoted = " ".join(f'"{w}"' for w in words)
+        rows = db.execute(
+            """SELECT p.source, p.id, p.thread, p.author, p.date, p.url, p.title, p.text
+               FROM posts_index i JOIN posts p ON p.rowid = i.rowid
+               WHERE posts_index MATCH ? AND (p.date >= ? OR p.date = '') ORDER BY p.date DESC LIMIT ?""",
+            (f"NEAR({quoted}, 8)" if len(words) > 1 else quoted, since, max(1, limit // len(terms))))
+        for row in rows:
+            post = Post(*row)
+            found.setdefault(post.key, post)
+    return list(found.values())
+
+
+def library(db):
+    """What has been saved: posts per source, and how many of them arrived today."""
+    today = dict(db.execute("SELECT source, posts FROM arrivals WHERE day = ?", (date.today().isoformat(),)))
+    return [{"source": s, "posts": n, "today": today.get(s, 0)}
+            for s, n in db.execute("SELECT source, count(*) FROM posts GROUP BY source ORDER BY 2 DESC")]
+
+
+# ---- The collector's memory -----------------------------------------------
+
+def progress(db):
+    return {job: {"cursor": json.loads(cursor), "next_run": when, "failures": failures, "message": message}
+            for job, cursor, when, failures, message in db.execute("SELECT * FROM progress")}
+
+
+def _set_progress(db, job, cursor, next_run, failures=0, message=""):
+    db.execute("INSERT OR REPLACE INTO progress VALUES (?,?,?,?,?)",
+               (job, json.dumps(cursor), next_run, failures, message))
+
+
+def set_progress(db, job, cursor, next_run, failures=0, message=""):
+    with db:
+        _set_progress(db, job, cursor, next_run, failures, message)
+
+
+def save_step(db, job, cursor, next_run, posts=(), todo=(), finished=()):
+    """Save one page of results and the place reached together, so a crash can lose neither.
+
+    todo: (source, thread, version, ready, info). A thread already read is queued again only when its
+    version changed. finished: (source, thread) pairs that have been read.
+    """
+    with db:
+        new = _insert(db, posts)
+        db.executemany("""INSERT INTO threads_todo VALUES (?,?,?,?,?,0) ON CONFLICT DO UPDATE
+            SET version = excluded.version, ready = excluded.ready, info = excluded.info, done = 0
+            WHERE version != excluded.version""",
+                       [(s, t, v, ready, json.dumps(info)) for s, t, v, ready, info in todo])
+        db.executemany("UPDATE threads_todo SET done = 1 WHERE source = ? AND thread = ?", finished)
+        _set_progress(db, job, cursor, next_run)
+    return new
+
+
+def waiting_threads(db, source, now, limit):
+    """Threads due to be read, newest first."""
+    return [(s, t, json.loads(info)) for s, t, info in db.execute(
+        """SELECT source, thread, info FROM threads_todo WHERE source = ? AND done = 0 AND ready <= ?
+           ORDER BY ready DESC LIMIT ?""", (source, now, limit))]
 
 
 def all_posts(db):

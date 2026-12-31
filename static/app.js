@@ -33,7 +33,7 @@ const percent = (part, whole) => whole ? Math.round(100 * part / whole) + "%" : 
 const tile = (value, name) => el("div", {class: "tile"}, el("b", {}, String(value)), el("span", {}, name));
 const tag = text => el("span", {class: "tag " + text}, text);
 const sourceName = s => s === "hackernews" ? "Hacker News" : s === "import" ? "Your files"
-  : s.replace(/^stackexchange:/, "Stack Exchange: ").replace(/^forum:/, "").replace(/^rss:/, "Feed: ");
+  : s.replace(/^stackexchange:/, "Stack Exchange: ").replace(/^forum:/, "").replace(/^reddit:/, "Reddit: r/").replace(/^rss:/, "Feed: ");
 const wide = chart => el("div", {class: "table"}, chart);
 const card = (title, note, ...body) => el("section", {class: "card"}, el("h2", {}, title),
   note && el("p", {class: "note"}, note), ...body);
@@ -292,6 +292,27 @@ function decidePage(list) {
       }}), el("a", {href: `#/problem/${p.id}`}, p.problem), p.decision.status, total(p)])))];
 }
 
+function libraryPage(lib) {
+  const sum = key => lib.sources.reduce((n, s) => n + s[key], 0);
+  const at = seconds => new Date(seconds * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
+  const doing = s => s.problem ? `Waiting: ${s.problem}. Next try ${at(s.next_try)}.`
+    : !s.worked ? "Not started yet"
+    : s.caught_up < s.lists ? `Reading old posts (${s.caught_up} of ${s.lists} lists finished)`
+    : s.threads ? "Reading discussions" : "Up to date, watching for new posts";
+  const skipped = lib.services.flatMap(s => s.skipped);
+  return [el("h1", {}, "Library"), el("p", {class: "sub"}, "Posts collected in the background. Every scan searches them as well as the live sites."),
+    el("div", {class: "tiles"}, tile(sum("posts").toLocaleString("en"), "posts saved"), tile(sum("today").toLocaleString("en"), "added today"),
+      tile(lib.sources.length, "places")),
+    lib.on ? card("What the collector is doing", null, table(["Site", "Now", "#Discussions to read"],
+      lib.services.map(s => [s.name, doing(s), s.threads.toLocaleString("en")])))
+      : card("The collector is off", "Turn it on under [harvest] in config.toml, then restart."),
+    skipped.length ? card("Trouble with single lists", "These are tried again by themselves.", el("ul", {}, skipped.map(t => el("li", {}, t)))) : null,
+    card("Weekly AI scan", lib.weekly.length ? `${lib.when}: ${lib.weekly.join(", ")}.${state.ai ? "" : " AI is not set up, so these will not run."}`
+      : "Off. List fields under [auto] in config.toml to turn it on. It uses your Claude allowance."),
+    lib.sources.length ? card("Posts by place", null, table(["Place", "#Saved", "#Added today"],
+      lib.sources.map(s => [sourceName(s.source), s.posts.toLocaleString("en"), s.today.toLocaleString("en")]))) : null];
+}
+
 // ---- Navigation -----------------------------------------------------------
 
 let turn = 0;
@@ -306,13 +327,14 @@ async function render() {
     else if (name === "scan") parts = scanPage(await api(`scan/${arg}`));
     else if (name === "problem") parts = problemPage(await api(`problem/${arg}`));
     else if (name === "decide") parts = decidePage(await api("decisions"));
+    else if (name === "library") parts = libraryPage(await api("library"));
     else parts = await overview();
   } catch (e) {
     parts = [el("h1", {}, "Something went wrong"), el("p", {class: "error"}, e.message)];
   }
   if (mine !== turn) return;      // the reader has already moved on
   page.replaceChildren(...parts.flat().filter(Boolean));
-  const tab = name === "decide" ? "#/decide" : ["fields", "field", "scan", "problem"].includes(name) ? "#/fields" : "#/";
+  const tab = ["decide", "library"].includes(name) ? `#/${name}` : ["fields", "field", "scan", "problem"].includes(name) ? "#/fields" : "#/";
   document.querySelectorAll("nav a").forEach(a => a.classList.toggle("on", a.getAttribute("href") === tab));
   if (state?.job.running) watch();
 }

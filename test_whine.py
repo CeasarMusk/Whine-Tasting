@@ -1,16 +1,21 @@
 import http.client
+import base64
 import json
+import os
+import sqlite3
 import tempfile
 import threading
 import time
 import tomllib
 import unittest
 import urllib.error
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
 import analyze
 import group
+import harvest
 import whine
 import scan
 import sources
@@ -240,7 +245,8 @@ class Forums(unittest.TestCase):
             if url.endswith("robots.txt"):
                 return robots
             return json.dumps(self.TOPIC if "/t/" in url else self.LIST).encode()
-        with mock.patch.object(sources, "fetch", fetch), mock.patch.object(sources.time, "sleep"):
+        with mock.patch.object(sources, "fetch", fetch), mock.patch.object(sources.time, "sleep"), \
+                mock.patch.dict(sources._robots, clear=True):
             try:
                 return sources.discourse("https://f.com/", 365, 1, lambda t: "damage" in t), asked
             except sources.SourceError as e:
@@ -391,6 +397,241 @@ class FirstStart(unittest.TestCase):
             self.assertEqual((home / "painfinder.db").read_bytes(), before)
             self.assertEqual((home / "terms" / "tech.json").read_text(), "{}")
             self.assertEqual((home / "data" / "terms" / "tech.json").read_text(), "changed")
+
+
+class Library(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / "x.db"
+
+    def test_old_database_is_upgraded_and_backed_up(self):
+        old = sqlite3.connect(self.path)
+        old.execute("CREATE TABLE posts (source TEXT, id TEXT, thread TEXT, author TEXT, date TEXT, url TEXT, "
+                    "title TEXT, text TEXT, PRIMARY KEY (source, id))")
+        old.execute("INSERT INTO posts VALUES ('hackernews','1','t','a','2026-01-01','u','T','late invoices')")
+        old.commit()
+        old.close()
+        for _ in range(2):
+            db = store.open_db(self.path)
+            self.addCleanup(db.close)
+            self.assertEqual([p.id for p in store.search_posts(db, ["late invoice"])], ["1"])
+        copy = sqlite3.connect(self.path.with_name("before-library.db"))
+        self.addCleanup(copy.close)
+        self.assertEqual(copy.execute("SELECT id FROM posts").fetchall(), [("1",)])
+
+    def test_search_treats_everything_as_plain_words(self):
+        db = store.open_db(":memory:")
+        store.save_posts(db, [post(1, "the invoice was late"), post(2, "nothing here")])
+        for term in ('"', "NEAR(", "title:x", "a* OR", "_", "", "'; DROP TABLE posts", "-"):
+            store.search_posts(db, [term])
+        self.assertEqual(len(store.search_posts(db, ["late invoices", '"'])), 1)
+
+    def test_only_fitting_places_are_used(self):
+        db = store.open_db(":memory:")
+        store.save_posts(db, [post(1, "late rent", source="reddit:Landlord"), post(2, "late rent", source="reddit:HVAC"),
+                              post(3, "late rent")])
+        config = tomllib.loads((Path(__file__).parent / "config.toml").read_text())
+        def found(name, strict=False):
+            return {p.id for p in scan.from_library(db, name, ["late rent"], config, strict)}
+        self.assertEqual(found("landlords"), {"1", "3"})
+        self.assertEqual(found("zebras"), {"1", "2", "3"})
+        self.assertEqual(found("zebras", True), {"3"})
+
+    def test_one_redditor_is_one_person(self):
+        self.assertEqual(post(1, "x", "jo", source="reddit:a").person, post(2, "x", "jo", source="reddit:b").person)
+
+
+class Harvest(unittest.TestCase):
+    CONFIG = {"search": {"max_stackexchange_sites": 3, "stackexchange_max_age_days": 1825}, "industries": [],
+              "rules": RULES, "group": {"min_points": 2},
+              "harvest": {"days_back": 730, "check_again_hours": 6, "stackexchange_keep": 150,
+                          "stackexchange_keep_with_key": 500, "forum_pages": 100, "forum_gap_seconds": 3,
+                          "comments_after_days": 3}}
+    NOW = 1_800_000_000
+
+    def setUp(self):
+        self.db = store.open_db(":memory:")
+        self.c = harvest.Collector(self.CONFIG)
+        for patch in (mock.patch.object(sources.time, "sleep"), mock.patch.object(sources, "se_left", None),
+                      mock.patch.dict(sources._next, clear=True), mock.patch.dict(sources._robots, clear=True),
+                      mock.patch.dict(os.environ)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        os.environ.pop("STACKEXCHANGE_KEY", None)
+
+    def test_sweep_reads_everything_once_and_survives_restarts(self):
+        # 25 posts, many of them in the same second, on pages of 4
+        written = {n: self.NOW - 100 - n // 3 for n in range(25)}
+
+        def page(term, since, before, size=4):
+            hits = sorted((n for n, t in written.items() if since <= t < before), key=lambda n: -written[n])[:size]
+            return [post(n, "x") for n in hits], [written[n] for n in hits], len(hits) >= size
+        job = harvest.Job("hackernews x", "Hacker News", self.c._hackernews("x"))
+        with mock.patch.object(sources, "hackernews_page", page):
+            steps = 0
+            while "before" in (store.progress(self.db).get(job.name) or {"cursor": {"before": 1}})["cursor"]:
+                self.c = harvest.Collector(self.CONFIG)      # as after a restart
+                self.c.step(self.db, [job], self.NOW + steps)
+                steps += 1
+                self.assertLess(steps, 60)
+            self.assertEqual(len(store.all_posts(self.db)), 25)
+            written[99] = self.NOW + 50
+            self.assertGreater(self.c.step(self.db, [job], self.NOW + 60), 3600)      # caught up: rests
+            self.c.step(self.db, [job], self.NOW + 7 * 3600)
+        self.assertEqual(len(store.all_posts(self.db)), 26)
+
+    def test_dead_service_waits_longer_each_time_and_others_go_on(self):
+        ran = []
+
+        def dead(db, cursor, now):
+            ran.append("dead")
+            raise sources.SourceError("HTTP 500", 500)
+
+        def fine(db, cursor, now):
+            ran.append("fine")
+            return harvest.Step({}, 60)
+        jobs = [harvest.Job("a1", "A", dead), harvest.Job("a2", "A", dead), harvest.Job("b", "B", fine)]
+        now, waits = self.NOW, []
+        for _ in range(3):
+            self.c.step(self.db, jobs, now)
+        self.assertEqual(ran, ["dead", "fine"])
+        for _ in range(8):
+            when = store.progress(self.db)["service A"]["next_run"]
+            waits.append(when - now)
+            now = when
+            self.c.step(self.db, jobs[:2], now)
+        self.assertEqual(waits[:3], [900, 1800, 3600])
+        self.assertEqual(waits[-1], 6 * 3600)
+
+    def test_wait_named_by_the_site_is_kept(self):
+        def limited(db, cursor, now):
+            raise sources.SourceError("HTTP 429", 429, 5000)
+        self.c.step(self.db, [harvest.Job("a", "A", limited)], self.NOW)
+        self.assertEqual(store.progress(self.db)["service A"]["next_run"], self.NOW + 5000)
+
+    def test_missing_page_only_stops_its_own_job(self):
+        def missing(db, cursor, now):
+            raise sources.SourceError("HTTP 404", 404)
+        self.c.step(self.db, [harvest.Job("a", "A", missing)], self.NOW)
+        self.assertNotIn("service A", store.progress(self.db))
+        self.assertEqual(store.progress(self.db)["a"]["failures"], 1)
+
+    def test_stackexchange_reserve_and_key(self):
+        asked = []
+
+        def reply(url, params=None):
+            asked.append(params)
+            return {"items": [], "quota_remaining": 150}
+        job = harvest.Job("stackexchange law x", "Stack Exchange", self.c._questions("law", "x"))
+        with mock.patch.object(sources, "fetch_json", reply):
+            self.c.step(self.db, [job], self.NOW)
+            self.c.step(self.db, [job], self.NOW + 2 * 86400)
+            self.assertEqual(len(asked), 1)
+            self.assertIn("keeping 150", store.progress(self.db)["service Stack Exchange"]["message"])
+            os.environ["STACKEXCHANGE_KEY"] = "k"
+            sources.stackexchange_page("x", "law", 0, 1)
+        self.assertEqual((asked[0].get("key"), asked[1]["key"]), (None, "k"))
+
+    def test_reddit_through_the_archive(self):
+        old, new = self.NOW - 10 * 86400, self.NOW - 3600
+        listing = {"data": [
+            {"id": "n", "author": "ann", "created_utc": new, "title": "A &amp; B", "num_comments": 0,
+             "selftext": "I waste 5 hours a week, a nightmare"},
+            {"id": "o", "author": "bob", "created_utc": old, "title": "t", "num_comments": 4,
+             "selftext": "They overcharged me again"},
+            {"id": "z", "author": "cy", "created_utc": old, "title": "t", "num_comments": 0, "selftext": "They overcharged me"},
+            {"id": "q", "author": "di", "created_utc": old, "title": "t", "num_comments": 9, "selftext": "Nice day"},
+            {"id": "r", "author": "x", "created_utc": old, "title": "t", "num_comments": 9, "selftext": "[removed]"}]}
+        tree = {"data": [{"kind": "t1", "data": {"id": "c1", "author": "eve", "created_utc": old, "body": "Same here",
+                          "replies": {"kind": "Listing", "data": {"children": [
+                              {"kind": "t1", "data": {"id": "c2", "author": "[deleted]", "created_utc": old, "body": "gone", "replies": ""}},
+                              {"kind": "t1", "data": {"id": "c3", "author": "flo", "created_utc": old, "body": "Me too", "replies": ""}},
+                              {"kind": "more", "data": {"children": ["c4"]}}]}}}}]}
+        with mock.patch.object(sources, "fetch_json", lambda url, p=None: tree if "tree" in url else listing):
+            self.c.step(self.db, [harvest.Job("reddit posts Plumbing", "R", self.c._reddit("Plumbing"))], self.NOW)
+            self.assertEqual({p.id for p in store.all_posts(self.db)}, {"n", "o", "z", "q"})
+            self.assertEqual([t for _, t, _ in store.waiting_threads(self.db, "reddit:Plumbing", self.NOW, 9)], ["o"])
+            self.assertEqual(len(store.waiting_threads(self.db, "reddit:Plumbing", self.NOW + 5 * 86400, 9)), 2)
+            self.c.step(self.db, [harvest.Job("reddit comments Plumbing", "R", self.c._comments("Plumbing"))], self.NOW)
+        found = {p.id: p for p in store.all_posts(self.db)}
+        self.assertEqual(set(found), {"n", "o", "z", "q", "c1", "c3"})
+        self.assertEqual((found["n"].title, found["c3"].thread), ("A & B", "o"))
+        self.assertEqual(found["c3"].url, "https://www.reddit.com/comments/o/_/c3/")
+
+    def test_archive_error_reply_is_a_failure(self):
+        with mock.patch.object(sources, "fetch_json", return_value={"data": None, "error": "Technical difficulties"}):
+            with self.assertRaisesRegex(sources.SourceError, "Technical"):
+                sources.reddit_page("x", 0, 1)
+
+    def test_forum_topic_is_read_again_only_when_it_changed(self):
+        topic = ("forum:f.com", "7", "2026-01-01", 0, {"title": "t"})
+        store.save_step(self.db, "j", {}, 0, (), [topic])
+        store.save_step(self.db, "j", {}, 0, (), (), [("forum:f.com", "7")])
+        store.save_step(self.db, "j", {}, 0, (), [topic])
+        self.assertEqual(store.waiting_threads(self.db, "forum:f.com", 1, 9), [])
+        store.save_step(self.db, "j", {}, 0, (), [("forum:f.com", "7", "2026-02-01", 0, {"title": "t"})])
+        self.assertEqual(len(store.waiting_threads(self.db, "forum:f.com", 1, 9)), 1)
+
+
+class Weekly(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for patch in (mock.patch.object(store, "DATA", Path(folder.name)), mock.patch.object(web, "ai_ready", return_value=True)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.job = mock.Mock(running=False)
+
+    def weekly(self):
+        return web.Weekly({"ai": {}, "auto": {"ai_fields": ["Tax"], "day": "sunday", "hour": 3}}, self.job)
+
+    def test_runs_once_a_week_even_after_restarts(self):
+        for when, starts in (("2027-01-01T12:00", 0), ("2027-01-03T02:59", 0), ("2027-01-03T03:00", 1),
+                             ("2027-01-03T03:01", 1), ("2027-01-09T23:00", 1), ("2027-01-11T08:00", 2)):
+            self.weekly().check(datetime.fromisoformat(when))
+            self.assertEqual(self.job.start.call_count, starts, when)
+
+    def test_waits_for_a_running_scan(self):
+        self.weekly().check(datetime(2027, 1, 1))
+        self.job.running = True
+        self.weekly().check(datetime(2027, 1, 3, 4))
+        self.job.running = False
+        self.weekly().check(datetime(2027, 1, 3, 5))
+        self.assertEqual(self.job.start.call_count, 1)
+
+
+class Network(Website):
+    """Everything the website does must also hold behind the password."""
+    GOOD = "Basic " + base64.b64encode(b"me:long password").decode()
+
+    def setUp(self):
+        super().setUp()
+        self.server.RequestHandlerClass = web.handler({"industries": []}, self.port, self.job, ["home.lan"], "long password")
+
+    def call(self, path, body=None, **headers):
+        return super().call(path, body, **{"Authorization": self.GOOD, **headers})
+
+    def test_password_is_needed_everywhere(self):
+        wrong = "Basic " + base64.b64encode(b"me:wrong").decode()
+        with mock.patch.object(web.time, "sleep"):
+            for given in ("", "Basic", "Basic !!!", "Bearer x", wrong):
+                for path, body in (("/", None), ("/app.js", None), ("/api/state", None), ("/api/scan", {"kind": "broad"})):
+                    status, _, headers = self.call(path, body, Authorization=given)
+                    self.assertEqual(status, 401, (given, path))
+                    self.assertIn("Basic", headers["WWW-Authenticate"])
+
+    def test_listed_name_works_and_others_do_not(self):
+        self.assertEqual(self.call("/", Host=f"Home.lan:{self.port}")[0], 200)
+        self.assertEqual(self.call("/", Host=f"other.lan:{self.port}")[0], 403)
+
+    def test_refuses_to_start_unprotected(self):
+        for settings in ({"WHINE_HOSTS": "home.lan"}, {"WHINE_BIND": "0.0.0.0"}, {"WHINE_HOSTS": "a", "WHINE_PASSWORD": "short"},
+                         {"WHINE_BIND": "0.0.0.0", "WHINE_PASSWORD": "long password"}):
+            with mock.patch.dict(os.environ, settings, clear=True), self.assertRaises(SystemExit):
+                web.network_settings()
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(web.network_settings(), ([], ""))
 
 
 class Reporting(unittest.TestCase):

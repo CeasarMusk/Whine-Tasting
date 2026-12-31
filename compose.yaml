@@ -2,13 +2,17 @@ services:
   whine:
     build: .
     init: true
+    restart: unless-stopped       # comes back after a reboot, unless you stopped it
     ports:
-      - "127.0.0.1:8321:8321"     # this computer only; do not remove 127.0.0.1
+      # This computer only, unless .env sets WHINE_BIND. Then .env must also set a password.
+      - "${WHINE_BIND:-127.0.0.1}:8321:8321"
+    environment:
+      TZ: ${TZ:-UTC}              # your time zone, for the weekly scan
     volumes:
       - ./data:/app/data          # your results stay here, outside the container
       - ./config.toml:/app/config.toml:ro
     env_file:
-      - path: .env                # your Claude token, only needed for AI
+      - path: .env                # keys and password, see .env.example
         required: false
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
