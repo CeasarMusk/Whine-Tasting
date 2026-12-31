@@ -1,0 +1,18 @@
+# Saved scans, reports and search terms (contain text copied from other people's posts)
+/data/
+/terms/
+/reports/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
