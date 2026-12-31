@@ -1,0 +1,14 @@
+services:
+  whine:
+    build: .
+    init: true
+    ports:
+      - "127.0.0.1:8321:8321"     # this computer only; do not remove 127.0.0.1
+    volumes:
+      - ./data:/app/data          # your results stay here, outside the container
+      - ./config.toml:/app/config.toml:ro
+    env_file:
+      - path: .env                # your Claude token, only needed for AI
+        required: false
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]

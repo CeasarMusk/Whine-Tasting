@@ -1,0 +1,6 @@
+# Leave out everything (results, .env) except what the site needs.
+*
+!*.py
+!config.toml
+!static
+test_*.py

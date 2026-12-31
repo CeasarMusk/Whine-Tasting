@@ -1,0 +1,156 @@
+# Whine Tasting settings. Edit freely; everything has a comment.
+
+[search]
+max_age_days = 730          # ignore Hacker News posts older than this
+stackexchange_max_age_days = 1825  # Stack Exchange is quieter, so look further back
+results_per_term = 15       # posts to request for each search term
+threads_to_read = 12        # best-matching threads to open in full
+max_stackexchange_sites = 3 # each extra site adds one request per term (free limit: about 300 a day)
+skip_titles = '(who is hiring|who wants to be hired|seeking freelancer)'  # job threads, not problems
+default_sites = ["softwarerecs", "freelancing", "workplace"]  # used with --no-ai
+
+broad_terms = 4             # terms per industry in a broad scan (all industries share the daily limit)
+topics_per_forum = 12       # forum discussions to open in a deep scan, one second apart
+max_forums = 3              # forums to read in a deep scan
+
+[ai]
+model = "sonnet"            # any model name that `claude --model` accepts
+max_calls = 4               # hard limit per run
+max_posts = 160             # posts shown to the AI
+max_chars_per_post = 1400   # longer posts are cut for the AI
+max_total_chars = 150000    # total post text shown to the AI
+timeout_seconds = 400
+
+# Grouping posts into problems without AI.
+[group]
+min_points = 2              # rule points (below) a post needs to count as a complaint
+closeness = 0.18            # 0 to 1: lower makes fewer, broader groups
+max_posts = 600             # highest-scoring complaints to group
+max_problems = 25           # problems to keep for each field
+
+# RSS or Atom feeds from niche forums. "all" is read for every field;
+# other names are read when they match the field you type.
+[feeds]
+all = []
+# plumbing = ["https://example.com/forum/index.rss"]
+
+# Public forums that run Discourse and allow automated reading (checked against robots.txt each time).
+# "about" decides which fields a forum is used for: list the words someone might type.
+[[forums]]
+url = "https://airhostsforum.com"
+about = "short-term rental hosts airbnb vacation rental property hospitality cleaning guests"
+[[forums]]
+url = "https://community.avail.com"
+about = "landlords rental property management tenants real estate"
+[[forums]]
+url = "https://community.shopify.com"
+about = "online shops ecommerce retail sellers stores shipping"
+[[forums]]
+url = "https://community.quickfile.co.uk"
+about = "bookkeeping accounting accountants small business invoices tax"
+[[forums]]
+url = "https://www.protaxcommunity.com"
+about = "tax preparers accounting accountants bookkeeping"
+[[forums]]
+url = "https://forum.manager.io"
+about = "accounting bookkeeping small business invoices inventory"
+[[forums]]
+url = "https://forum.houzz.com"
+about = "contractors construction remodeling interior design trades renovation"
+[[forums]]
+url = "https://forum.freightwaves.com"
+about = "trucking freight logistics carriers brokers drivers"
+[[forums]]
+url = "https://forum.coworking.org"
+about = "coworking office space operators members"
+[[forums]]
+url = "https://forum.growersnetwork.org"
+about = "farming growers greenhouse agriculture cannabis"
+[[forums]]
+url = "https://community.glowforge.com"
+about = "crafts makers handmade laser custom products etsy"
+[[forums]]
+url = "https://community.make.com"
+about = "automation integrations no-code"
+
+# Industries compared in the broad scan. Terms are searched on Hacker News and the listed site.
+[[industries]]
+name = "Short-term rentals"
+terms = ["airbnb host", "vacation rental", "guest damage", "cleaning turnover"]
+site = "travel"
+[[industries]]
+name = "Landlords and property"
+terms = ["property manager", "tenant screening", "late rent", "security deposit"]
+site = "diy"
+[[industries]]
+name = "Online shops"
+terms = ["shopify store", "chargeback", "inventory sync", "product returns"]
+site = "magento"
+[[industries]]
+name = "Accounting and tax"
+terms = ["bookkeeping", "quickbooks", "sales tax", "expense receipts"]
+site = "money"
+[[industries]]
+name = "Construction and trades"
+terms = ["change order", "general contractor", "building permit", "job estimate"]
+site = "diy"
+[[industries]]
+name = "Trucking and freight"
+terms = ["freight broker", "truck driver", "dispatch", "customs paperwork"]
+site = "law"
+[[industries]]
+name = "Farming and growing"
+terms = ["farm equipment", "crop insurance", "greenhouse", "farmers market"]
+site = "gardening"
+[[industries]]
+name = "Healthcare offices"
+terms = ["prior authorization", "medical billing", "patient intake", "insurance claims"]
+site = "health"
+[[industries]]
+name = "Legal services"
+terms = ["contract review", "billable hours", "document discovery", "law firm"]
+site = "law"
+[[industries]]
+name = "Teaching and schools"
+terms = ["grading papers", "lesson planning", "parent communication", "student information system"]
+site = "academia"
+[[industries]]
+name = "Freelancers and agencies"
+terms = ["late invoice", "scope creep", "client onboarding", "freelance contract"]
+site = "freelancing"
+[[industries]]
+name = "Software and IT"
+terms = ["security questionnaire", "cloud bill", "flaky tests", "certificate renewal"]
+site = "serverfault"
+
+# Shortlist rules: a post earns the points once per rule it matches.
+# Patterns are regular expressions and ignore upper/lower case.
+[[rules]]
+name = "lost money"
+points = 3
+pattern = '''(cost(s|ing)? (me|us)|lost (a |the )?(sale|deal|client|customer|job|money|\$)|losing (money|customers|clients|deals|sales)|too expensive|overpriced|\brefund|never paid|(unexpected|surprise|huge|hidden|extra) (bill|charge|cost|fee|invoice)s?|overcharg|charged (me|us)|cost overrun|out of pocket|[$£€]\s?\d)'''
+
+[[rules]]
+name = "lost time"
+points = 3
+pattern = '''(\bhours? (a|per|every|each) (day|week|month)|(takes?|took|spen[dt]|wast\w+|burn\w*|spend\w*) .{0,40}\b(hours?|days?|weeks?|months?|weekends?|evenings?|time)\b|time[- ]consuming|tedious|full[- ]time job)'''
+
+[[rules]]
+name = "workaround"
+points = 3
+pattern = '''(spreadsheet|\bexcel\b|by hand|manual(ly)?\b|work[- ]?around|copy[- /]?(and[- ])?past|wrote (a|my own) (script|tool)|on paper|google (sheet|doc)|ended up (building|writing|hiring)|(one|1) by (one|1)|duplicate (system|entry|work)|have to (maintain|re-?enter|re-?type|chase))'''
+
+[[rules]]
+name = "asking for help"
+points = 2
+pattern = '''(is there (a|any) (tool|app|software|service|way)|how do you (all )?(handle|manage|deal|keep track)|what do you (all )?use (for|to)|any recommendations|looking for (a|an) (tool|app|software|service))'''
+
+[[rules]]
+name = "frustration"
+points = 2
+pattern = '''(frustrat|nightmare|\bhate\b|pain in the|painful|fed up|breaking point|sick of|ridiculous|racket|gave up|headache|struggl|annoy|\bpain\b|broken|unreliable|flaky|\bfail(s|ed|ing|ures?)?\b|outage|impossible|silently|forgot|\bangry\b|waste|\bmess\b|no way to|(can't|cannot|won't|doesn't|does not) (work|find|get|keep|seem|support))'''
+
+[[rules]]
+name = "at work"
+points = 1
+pattern = '''(\bmy (business|company|clients?|customers?|team|employees)\b|\bour (business|company|clients?|customers?|team|employees)\b|\bwe run\b|\bi run\b)'''

@@ -1,0 +1,33 @@
+{
+  "groups": [
+    "Managed service providers (MSPs) running IT for small businesses",
+    "In-house system administrators and IT operations teams",
+    "DevOps and cloud platform teams at software companies",
+    "Security and compliance teams at SaaS companies preparing for audits",
+    "Salesforce and business-application admins and implementation consultants"
+  ],
+  "terms": [
+    "license audit",
+    "patch management",
+    "user offboarding",
+    "ticket backlog",
+    "certificate renewal",
+    "tenant migration",
+    "cloud bill",
+    "egress fees",
+    "on-call alerts",
+    "flaky tests",
+    "SOC 2 evidence",
+    "security questionnaire",
+    "access review",
+    "data migration",
+    "API deprecation"
+  ],
+  "sites": [
+    "serverfault",
+    "devops",
+    "salesforce",
+    "security",
+    "sharepoint"
+  ]
+}
